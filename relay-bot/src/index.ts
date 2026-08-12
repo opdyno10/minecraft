@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import express from 'express';
-import { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonStyle, ChatInputCommandInteraction, Client, Events, GatewayIntentBits, ModalBuilder, REST, Routes, SlashCommandBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
+import { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonStyle, ChatInputCommandInteraction, Client, Events, GatewayIntentBits, ModalBuilder, REST, Routes, SlashCommandBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createServer } from 'node:http';
 import { ActivationGrant, Consent, Database } from './database.js';
@@ -17,6 +17,7 @@ const cfg = {
   databaseUrl: process.env.DATABASE_URL!,
   publicRelayUrl: process.env.RELAY_PUBLIC_URL
     ?? (process.env.RAILWAY_PUBLIC_DOMAIN ? `wss://${process.env.RAILWAY_PUBLIC_DOMAIN}/client` : ''),
+  modDownloadUrl: process.env.MOD_DOWNLOAD_URL ?? '',
   port: Number(process.env.PORT ?? 3000)
 };
 
@@ -56,6 +57,29 @@ function canControl(session: Session, discordId: string, interaction: ChatInputC
   const developer = roles && 'cache' in roles && roles.cache.has(cfg.developerRoleId);
   return Boolean(developer || session.consent.delegates.includes(discordId));
 }
+function consentComponents(selected: string[]) {
+  const options = [
+    ['coordinates', 'Coordinates'],
+    ['server', 'Server address'],
+    ['delegatedMessages', 'Messages']
+  ] as const;
+  const buttons = options.map(([key, label]) => {
+    const checked = selected.includes(key);
+    return new ButtonBuilder()
+      .setCustomId(`consent-toggle:${key}`)
+      .setLabel(`${checked ? '✅' : '⬜'} ${label}`)
+      .setStyle(checked ? ButtonStyle.Success : ButtonStyle.Secondary);
+  });
+  const continueButton = new ButtonBuilder()
+    .setCustomId('consent-continue')
+    .setLabel('Continue')
+    .setStyle(ButtonStyle.Primary)
+    .setDisabled(selected.length === 0);
+  return [
+    new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons),
+    new ActionRowBuilder<ButtonBuilder>().addComponents(continueButton)
+  ];
+}
 function sign(payload: object) { return crypto.sign(null, Buffer.from(JSON.stringify(payload)), cfg.privateKey).toString('base64url'); }
 function signedCommand(type: string, senderDiscordId: string, senderDisplayName: string, body: string) {
   const payload = { requestId: crypto.randomUUID(), type, senderDiscordId, senderDisplayName, body, expiresAt: new Date(Date.now() + 30_000).toISOString() };
@@ -76,13 +100,7 @@ async function handle(interaction: ChatInputCommandInteraction) {
   try {
     const name = interaction.commandName;
     if (name === 'download') {
-      const permissions = new StringSelectMenuBuilder().setCustomId('consent-permissions').setPlaceholder('Select the permissions you approve').setMinValues(1).setMaxValues(3).addOptions(
-        new StringSelectMenuOptionBuilder().setLabel('Current coordinates').setDescription('Allow approved friends to use /hog').setValue('coordinates'),
-        new StringSelectMenuOptionBuilder().setLabel('Current server').setDescription('Allow approved friends to use /server').setValue('server'),
-        new StringSelectMenuOptionBuilder().setLabel('Delegated messages').setDescription('Allow approved friends to use /sayto').setValue('delegatedMessages')
-      );
-      const button = new ButtonBuilder().setCustomId('open-consent').setLabel('Continue').setStyle(ButtonStyle.Primary);
-      await interaction.reply({ content: 'Choose the permissions you approve. You can select multiple options. Nothing is activated until you submit the next form.', components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(permissions), new ActionRowBuilder<ButtonBuilder>().addComponents(button)], ephemeral: true });
+      await interaction.reply({ content: 'Choose what approved friends may do. Click a button to toggle it. By clicking Continue, you consent to the selected permissions; nothing activates until you submit your Minecraft username.', components: consentComponents([]), ephemeral: true });
       return;
     }
     if (name === 'friends') {
@@ -195,12 +213,17 @@ client.on(Events.InteractionCreate, interaction => void (async () => {
     await handle(interaction);
     return;
   }
-  if (interaction.isStringSelectMenu() && interaction.customId === 'consent-permissions') {
-    consentSelections.set(interaction.user.id, interaction.values);
-    await interaction.update({ content: 'Permissions selected. Click Continue, enter your Minecraft username, and optionally list delegated Discord friends.', components: interaction.message.components });
+  if (interaction.isButton() && interaction.customId.startsWith('consent-toggle:')) {
+    const key = interaction.customId.split(':')[1];
+    if (!['coordinates', 'server', 'delegatedMessages'].includes(key)) return;
+    const selected = new Set(consentSelections.get(interaction.user.id) ?? []);
+    if (selected.has(key)) selected.delete(key); else selected.add(key);
+    const values = [...selected];
+    consentSelections.set(interaction.user.id, values);
+    await interaction.update({ content: 'Choose what approved friends may do. Click a button to toggle it. By clicking Continue, you consent to the selected permissions; nothing activates until you submit your Minecraft username.', components: consentComponents(values) });
     return;
   }
-  if (interaction.isButton() && interaction.customId === 'open-consent') {
+  if (interaction.isButton() && interaction.customId === 'consent-continue') {
     if (!consentSelections.has(interaction.user.id)) { await interaction.reply({ content: 'Select at least one permission first.', ephemeral: true }); return; }
     const modal = new ModalBuilder().setCustomId('consent-form').setTitle('Companion consent');
     const username = new TextInputBuilder().setCustomId('username').setLabel('Minecraft username').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(16);
@@ -219,7 +242,10 @@ client.on(Events.InteractionCreate, interaction => void (async () => {
     const activation = { installationId: crypto.randomUUID(), minecraftUsername: username, accessToken: token, relayUrl: cfg.publicRelayUrl, relayPublicKeyPem: cfg.publicKey, expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(), consent, delegatedMessageAuthorIds: consent.delegates };
     await database.createActivation(token, { installationId: activation.installationId, username, ownerDiscordId: interaction.user.id, consent, expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 });
     const file = new AttachmentBuilder(Buffer.from(JSON.stringify(activation, null, 2)), { name: 'discord-companion.json' });
-    void interaction.reply({ content: 'Consent recorded. Place this file in your Minecraft `config` folder, then install the matching Fabric mod build. Keep this file private.', files: [file], ephemeral: true });
+    const downloadLine = cfg.modDownloadUrl
+      ? `\n\nDownload the Fabric mod: ${cfg.modDownloadUrl}`
+      : '\n\nThe mod download link is not configured yet; contact the owner.';
+    await interaction.reply({ content: `Consent recorded. Place the attached file in your Minecraft \`config\` folder, then install the Fabric mod.${downloadLine}\n\nKeep the activation file private.`, files: [file], ephemeral: true });
   }
 })().catch(error => console.error('Interaction failed:', error)));
 await database.initialize();
